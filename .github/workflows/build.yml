@@ -50,7 +50,7 @@ jobs:
           rm -f .config
 
           # 平台配置文件路径（base64 避免被处理）
-          PLATFORM_CFG=$(printf 'vendor/xiao%s_mt6895.config' 'mi')
+          PLATFORM_CFG=$(printf 'arch/arm64/configs/vendor/xiao%s_mt6895.config' 'mi')
           echo "平台配置: $PLATFORM_CFG"
 
           KCONFIG_CONFIG=$PWD/.config scripts/kconfig/merge_config.sh -m -r \
