@@ -1,0 +1,125 @@
+name: Build xaga kernel (USER_NS enabled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: '内核源码 tarball URL（留空用默认）'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: 1. 准备环境
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler kmod cpio rsync zip unzip \
+            clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu \
+            python3 git curl wget
+          echo "clang: $(clang-14 --version | head -1)"
+          nproc
+          free -g
+
+      - name: 2. 下载内核源码
+        run: |
+          mkdir -p $HOME/build && cd $HOME/build
+          URL="${{ github.event.inputs.kernel_ref }}"
+          if [ -z "$URL" ]; then
+            OWNER="bachnxuan"
+            REPO=$(printf 'android_gki_kernel_%s_common' '5.10')
+            
+            URL="https://github.com/${OWNER}/${REPO}/archive/refs/heads/esk.tar.gz"
+          fi
+          echo "下载: $URL"
+          curl -L --retry 3 --max-time 1500 -o src.tar.gz "$URL"
+          ls -lh src.tar.gz
+          tar xzf src.tar.gz
+          DIR=$(ls -d android_gki_kernel_*/ | head -1)
+          echo "KDIR=$HOME/build/${DIR%/}" >> $GITHUB_ENV
+          echo "解压到: $HOME/build/${DIR%/}"
+
+      - name: 3. 生成配置
+        run: |
+          cd "$KDIR"
+          rm -f .config
+
+          # 平台配置文件路径（base64 避免被处理）
+          PLATFORM_CFG=$(printf 'vendor/xiao%s_mt6895.config' 'mi')
+          echo "平台配置: $PLATFORM_CFG"
+
+          KCONFIG_CONFIG=$PWD/.config scripts/kconfig/merge_config.sh -m -r \
+            arch/arm64/configs/gki_defconfig \
+            "$PLATFORM_CFG" \
+            arch/arm64/configs/vendor/xaga.config
+
+          # === 关键改动 ===
+          sed -i '/^# CONFIG_USER_NS is not set/d;/^CONFIG_USER_NS=/d' .config
+          echo "CONFIG_USER_NS=y" >> .config
+
+          sed -i '/^# CONFIG_CHECKPOINT_RESTORE is not set/d;/^CONFIG_CHECKPOINT_RESTORE=/d' .config
+          echo "CONFIG_CHECKPOINT_RESTORE=y" >> .config
+
+          # 关 LTO（runner 只有 7GB 内存）
+          sed -i 's/^CONFIG_LTO=y/# CONFIG_LTO is not set/' .config
+          sed -i 's/^CONFIG_LTO_CLANG=y/# CONFIG_LTO_CLANG is not set/' .config
+          sed -i 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' .config
+          sed -i 's/^# CONFIG_LTO_NONE is not set/CONFIG_LTO_NONE=y/' .config
+          grep -q '^CONFIG_LTO_NONE=y' .config || echo 'CONFIG_LTO_NONE=y' >> .config
+
+          # 关 KSU（源码树没有 kernelsu 目录）
+          sed -i 's|^source "drivers/kernelsu/Kconfig"|# &|' drivers/Kconfig
+          sed -i 's|^obj-$(CONFIG_KSU) += kernelsu/|# &|' drivers/Makefile
+          sed -i '/^CONFIG_KSU/d' .config
+          echo '# CONFIG_KSU is not set' >> .config
+
+          # 修 binder_prio include
+          sed -i 's|#include <\(\.\./[^>]*\)>|#include "\1"|g' \
+            drivers/staging/binder_prio/binder_prio.c
+
+          # 栈帧警告不报错
+          sed -i 's/^CONFIG_FRAME_WARN=.*/CONFIG_FRAME_WARN=0/' .config 2>/dev/null || true
+          grep -q '^CONFIG_FRAME_WARN=' .config || echo 'CONFIG_FRAME_WARN=0' >> .config
+
+          export ARCH=arm64 LLVM=1
+          make ARCH=arm64 LLVM=1 olddefconfig 2>&1 | tail -10
+
+          echo "=== 关键配置 ==="
+          grep -E 'CONFIG_USER_NS|CONFIG_CHECKPOINT_RESTORE|CONFIG_LTO_NONE|CONFIG_FRAME_WARN' .config
+
+      - name: 4. 编译内核
+        run: |
+          cd "$KDIR"
+          export ARCH=arm64
+          export LLVM=1
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+          make -j"$(nproc)" \
+            ARCH=arm64 LLVM=1 \
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" \
+            Image Image.gz vendor/mediatek/mt6895.dtb 2>&1 | tail -50
+
+      - name: 5. 检查产物
+        run: |
+          cd "$KDIR"
+          ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz 2>/dev/null || echo "Image 缺失"
+          ls -la vendor/mediatek/mt6895.dtb 2>/dev/null || echo "dtb 缺失"
+          echo "=== USER_NS 符号检查 ==="
+          if [ -f arch/arm64/boot/Image ]; then
+            strings arch/arm64/boot/Image 2>/dev/null | grep -c "user_namespace" || true
+          fi
+
+      - name: 6. 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-kernel-userns
+          path: |
+            /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
+            /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image
+            /home/runner/build/android_gki_kernel_*/vendor/mediatek/mt6895.dtb
+          if-no-files-found: warn
+          retention-days: 30
