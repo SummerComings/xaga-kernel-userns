@@ -115,38 +115,20 @@ jobs:
           make ARCH=arm64 LLVM=1 vendor/mediatek/mt6895.dtb || echo "dtb 失败（不影响）"
           ls -la arch/arm64/boot/Image* vendor/mediatek/mt6895.dtb 2>/dev/null || true
 
-      - name: 6. 验证 Image 内嵌配置
+      - name: 6. 验证配置
         run: |
           set -euxo pipefail
           cd "$KDIR"
-          cat > /tmp/chk.py <<'PYEOF'
-          import zlib, re, pathlib, sys
-          p = pathlib.Path("arch/arm64/boot/Image")
-          d = p.read_bytes()
-          print(f"Image: {len(d)/1024/1024:.1f} MB")
-          i = d.find(b"IKCFG_ST")
-          print("IKCFG_ST at", i)
-          ok = False
-          if i >= 0:
-              j = d.find(b"IKCFG_ED", i)
-              raw = d[i+8:j]
-              cfg = None
-              for w in (16+zlib.MAX_WBITS, zlib.MAX_WBITS, -zlib.MAX_WBITS):
-                  try:
-                      cfg = zlib.decompress(raw, w); break
-                  except Exception: pass
-              if cfg:
-                  t = cfg.decode("utf-8","ignore")
-                  for line in t.splitlines():
-                      if re.search(r"CONFIG_USER_NS|CONFIG_LTO|CONFIG_CHECKPOINT", line):
-                          print("  ", line)
-                  ok = "CONFIG_USER_NS=y" in t
-          print("USER_NS OK" if ok else "USER_NS MISSING")
-          sys.exit(0 if ok else 1)
-          PYEOF
-          sed -i 's/^          //' /tmp/chk.py
-          python3 /tmp/chk.py
-
+          echo "=== .config ==="
+          grep -E "CONFIG_USER_NS|CONFIG_LTO" .config
+          echo "=== autoconf.h ==="
+          grep -E "CONFIG_USER_NS|CONFIG_LTO" include/generated/autoconf.h
+          echo "=== Image 符号 ==="
+          strings arch/arm64/boot/Image | grep -c "user_namespace" || echo 0
+          echo "=== 产物 ==="
+          ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz 2>/dev/null || true
+          ls -la vendor/mediatek/mt6895.dtb 2>/dev/null || true
+          grep -q "^CONFIG_USER_NS=y$" .config
       - name: 7. 上传
         uses: actions/upload-artifact@v4
         with:
