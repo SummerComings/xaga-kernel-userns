@@ -141,7 +141,6 @@ jobs:
           name: xaga-userns
           path: |
             /home/runner/build/android_gki_kernel_*/System.map
-            /home/runner/build/android_gki_kernel_*/vmlinux
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
             /home/runner/build/android_gki_kernel_*/vendor/mediatek/mt6895.dtb
