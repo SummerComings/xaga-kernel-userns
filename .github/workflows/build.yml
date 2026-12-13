@@ -1,10 +1,10 @@
-name: Build xaga kernel (USER_NS enabled)
+name: Build xaga kernel (USER_NS)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_ref:
-        description: '内核源码 tarball URL（留空用默认）'
+        description: '内核源码 tarball URL'
         required: false
         default: ''
 
@@ -31,12 +31,8 @@ jobs:
               sudo ln -sf /usr/bin/${t}-14 /usr/bin/${t}
             fi
           done
-          echo "=== 工具链 ==="
           clang --version | head -1
           ld.lld --version | head -1
-          aarch64-linux-gnu-gcc --version | head -1
-          nproc
-          free -g
 
       - name: 2. 下载内核源码
         run: |
@@ -48,13 +44,10 @@ jobs:
             REPO=$(printf 'android_gki_kernel_%s_common' '5.10')
             URL="https://github.com/${OWNER}/${REPO}/archive/refs/heads/esk.tar.gz"
           fi
-          echo "下载: $URL"
           curl -L --retry 3 --max-time 1500 -o src.tar.gz "$URL"
-          ls -lh src.tar.gz
           tar xzf src.tar.gz
           DIR=$(ls -d android_gki_kernel_*/ | head -1)
           echo "KDIR=$HOME/build/${DIR%/}" >> $GITHUB_ENV
-          echo "解压到: $HOME/build/${DIR%/}"
 
       - name: 3. 生成配置
         run: |
@@ -63,32 +56,21 @@ jobs:
           export PATH="/usr/lib/llvm-14/bin:$PATH"
           export ARCH=arm64
           export LLVM=1
-          command -v ld.lld
 
           rm -f .config
           PLATFORM_CFG=$(printf 'arch/arm64/configs/vendor/xiao%s_mt6895.config' 'mi')
-          echo "平台配置: $PLATFORM_CFG"
-          ls -la "$PLATFORM_CFG"
-
           KCONFIG_CONFIG=$PWD/.config scripts/kconfig/merge_config.sh -m -r \
             arch/arm64/configs/gki_defconfig \
             "$PLATFORM_CFG" \
             arch/arm64/configs/vendor/xaga.config
 
-          echo "=== 合并后 $(wc -l < .config) 行 ==="
-
-          # 关 KSU
           sed -i 's|^[[:space:]]*source "drivers/kernelsu/Kconfig"|# &|' drivers/Kconfig || true
           sed -i 's|^obj-$(CONFIG_KSU)[[:space:]]*+= kernelsu/|# &|' drivers/Makefile || true
-
-          # 修 binder_prio include
           [ -f drivers/staging/binder_prio/binder_prio.c ] && \
             sed -i 's|#include <\(\.\./[^>]*\)>|#include "\1"|g' drivers/staging/binder_prio/binder_prio.c
 
-          # 先补全默认值
           make ARCH=arm64 LLVM=1 olddefconfig
 
-          # 再用标准工具设置目标项
           ./scripts/config --file .config --enable USER_NS
           ./scripts/config --file .config --enable CHECKPOINT_RESTORE
           ./scripts/config --file .config --disable LTO
@@ -98,48 +80,81 @@ jobs:
           ./scripts/config --file .config --enable LTO_NONE
           ./scripts/config --file .config --set-val FRAME_WARN 0
 
-          # 不做 olddefconfig，直接 syncconfig（尊重用户设置）
-          make ARCH=arm64 LLVM=1 syncconfig || true
+          make ARCH=arm64 LLVM=1 syncconfig
 
-          echo "=== 最终配置 ==="
-          grep -E 'CONFIG_USER_NS|CONFIG_CHECKPOINT_RESTORE|CONFIG_LTO|CONFIG_FRAME_WARN' .config
+          echo "=== .config ==="
+          grep -E 'CONFIG_USER_NS|CONFIG_LTO' .config
+          echo "=== autoconf.h（编译时实际用的）==="
+          grep -E 'CONFIG_USER_NS|CONFIG_LTO' include/generated/autoconf.h || echo "autoconf 里没有"
 
-          if ! grep -q '^CONFIG_USER_NS=y$' .config; then
-            echo "!! CONFIG_USER_NS 未启用，中止"
-            exit 1
-          fi
+          grep -q '^CONFIG_USER_NS=y$' .config || { echo "!! .config 里 USER_NS 不是 y"; exit 1; }
 
-      - name: 4. 编译内核
+      - name: 4. 编译 Image（单目标）
         run: |
           set -euxo pipefail
           cd "$KDIR"
           export PATH="/usr/lib/llvm-14/bin:$PATH"
-          export ARCH=arm64
-          export LLVM=1
-          make -j"$(nproc)" \
-            ARCH=arm64 LLVM=1 \
-            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" \
-            Image Image.gz vendor/mediatek/mt6895.dtb
+          export ARCH=arm64 LLVM=1
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" Image
 
-      - name: 5. 检查产物
+          echo "=== 编译后 .config 是否被改 ==="
+          grep -E 'CONFIG_USER_NS|CONFIG_LTO' .config
+          echo "=== 编译后 autoconf.h ==="
+          grep -E 'CONFIG_USER_NS|CONFIG_LTO' include/generated/autoconf.h || echo "无"
+
+      - name: 5. 生成 Image.gz 和 dtb
         run: |
           set -euxo pipefail
           cd "$KDIR"
-          ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz
-          ls -la vendor/mediatek/mt6895.dtb || echo "dtb 缺失"
-          echo "=== user_namespace 符号计数 ==="
-          strings arch/arm64/boot/Image | grep -c "user_namespace" || echo 0
-          echo "=== .config 确认 ==="
-          grep -E "CONFIG_USER_NS|CONFIG_LTO" .config
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+          export ARCH=arm64 LLVM=1
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" \
+            Image.gz || echo "Image.gz 失败（不影响）"
+          make ARCH=arm64 LLVM=1 vendor/mediatek/mt6895.dtb || echo "dtb 失败（不影响）"
+          ls -la arch/arm64/boot/Image* vendor/mediatek/mt6895.dtb 2>/dev/null || true
 
-      - name: 6. 上传产物
+      - name: 6. 验证 Image 内嵌配置
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          cat > /tmp/chk.py <<'PYEOF'
+          import zlib, re, pathlib, sys
+          p = pathlib.Path("arch/arm64/boot/Image")
+          d = p.read_bytes()
+          print(f"Image: {len(d)/1024/1024:.1f} MB")
+          i = d.find(b"IKCFG_ST")
+          print("IKCFG_ST at", i)
+          ok = False
+          if i >= 0:
+              j = d.find(b"IKCFG_ED", i)
+              raw = d[i+8:j]
+              cfg = None
+              for w in (16+zlib.MAX_WBITS, zlib.MAX_WBITS, -zlib.MAX_WBITS):
+                  try:
+                      cfg = zlib.decompress(raw, w); break
+                  except Exception: pass
+              if cfg:
+                  t = cfg.decode("utf-8","ignore")
+                  for line in t.splitlines():
+                      if re.search(r"CONFIG_USER_NS|CONFIG_LTO|CONFIG_CHECKPOINT", line):
+                          print("  ", line)
+                  ok = "CONFIG_USER_NS=y" in t
+          print("USER_NS OK" if ok else "USER_NS MISSING")
+          sys.exit(0 if ok else 1)
+          PYEOF
+          sed -i 's/^          //' /tmp/chk.py
+          python3 /tmp/chk.py
+
+      - name: 7. 上传
         uses: actions/upload-artifact@v4
         with:
-          name: xaga-kernel-userns
+          name: xaga-userns
           path: |
-            /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image
+            /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
             /home/runner/build/android_gki_kernel_*/vendor/mediatek/mt6895.dtb
-            /home/runner/build/android_gki_kernel_*/.config
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 30
