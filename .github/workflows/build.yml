@@ -95,6 +95,8 @@ jobs:
           cd "$KDIR"
           export PATH="/usr/lib/llvm-14/bin:$PATH"
           export ARCH=arm64 LLVM=1
+          # 强制重建内嵌配置
+          rm -f kernel/config_data.gz kernel/config_data
           make -j"$(nproc)" ARCH=arm64 LLVM=1 \
             KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" Image
 
@@ -123,8 +125,12 @@ jobs:
           grep -E "CONFIG_USER_NS|CONFIG_LTO" .config
           echo "=== autoconf.h ==="
           grep -E "CONFIG_USER_NS|CONFIG_LTO" include/generated/autoconf.h
-          echo "=== Image 符号 ==="
-          strings arch/arm64/boot/Image | grep -c "user_namespace" || echo 0
+          echo "=== System.map 符号（关键）==="
+          if [ -f System.map ]; then
+            grep -E " (create_user_ns|free_user_ns|userns_install|from_kuid_munged)$" System.map || echo "  未找到 userns 符号"
+          else
+            echo "  System.map 不存在"
+          fi
           echo "=== 产物 ==="
           ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz 2>/dev/null || true
           ls -la vendor/mediatek/mt6895.dtb 2>/dev/null || true
@@ -134,6 +140,8 @@ jobs:
         with:
           name: xaga-userns
           path: |
+            /home/runner/build/android_gki_kernel_*/System.map
+            /home/runner/build/android_gki_kernel_*/vmlinux
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
             /home/runner/build/android_gki_kernel_*/vendor/mediatek/mt6895.dtb
