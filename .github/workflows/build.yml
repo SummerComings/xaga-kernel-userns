@@ -64,13 +64,30 @@ jobs:
             "$PLATFORM_CFG" \
             arch/arm64/configs/vendor/xaga.config
 
-          sed -i 's|^[[:space:]]*source "drivers/kernelsu/Kconfig"|# &|' drivers/Kconfig || true
-          sed -i 's|^obj-$(CONFIG_KSU)[[:space:]]*+= kernelsu/|# &|' drivers/Makefile || true
+          echo "=== 集成 BakaSU (ReSukiSU) ==="
+          BAKA_URL=$(printf 'https://github.com/Baka-SU/BakaSU/archive/refs/heads/%s.tar.gz' 'main')
+          curl -L --retry 3 --max-time 600 -o /tmp/bakasu.tar.gz "$BAKA_URL"
+          mkdir -p /tmp/bakasu && tar xzf /tmp/bakasu.tar.gz -C /tmp/bakasu
+          BAKA_SRC=$(ls -d /tmp/bakasu/*/ | head -1)
+          echo "  BakaSU 源码: $BAKA_SRC"
+          rm -rf drivers/kernelsu
+          mkdir -p drivers/kernelsu
+          cp -r "${BAKA_SRC}kernel/." drivers/kernelsu/
+          echo "  已复制 $(ls drivers/kernelsu | wc -l) 个条目"
+          # 确保 Kconfig / Makefile 有引用（ESK 原本就有，如被注释则恢复）
+          if ! grep -q '^source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          fi
+          if ! grep -q 'obj-$(CONFIG_KSU)' drivers/Makefile; then
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          fi
+          grep -n 'kernelsu' drivers/Kconfig drivers/Makefile | head -4
           [ -f drivers/staging/binder_prio/binder_prio.c ] && \
             sed -i 's|#include <\(\.\./[^>]*\)>|#include "\1"|g' drivers/staging/binder_prio/binder_prio.c
 
           make ARCH=arm64 LLVM=1 olddefconfig
 
+          ./scripts/config --file .config --enable KSU
           ./scripts/config --file .config --enable USER_NS
           ./scripts/config --file .config --enable CHECKPOINT_RESTORE
           ./scripts/config --file .config --disable LTO
@@ -122,7 +139,7 @@ jobs:
           set -euxo pipefail
           cd "$KDIR"
           echo "=== .config ==="
-          grep -E "CONFIG_USER_NS|CONFIG_LTO" .config
+          grep -E "CONFIG_USER_NS|CONFIG_LTO|CONFIG_KSU" .config
           echo "=== autoconf.h ==="
           grep -E "CONFIG_USER_NS|CONFIG_LTO" include/generated/autoconf.h
           echo "=== System.map 符号（关键）==="
