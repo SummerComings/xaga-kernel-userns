@@ -1,4 +1,4 @@
-name: Build xaga kernel (USER_NS)
+name: Build xaga kernel (USER_NS + BakaSU)
 
 on:
   workflow_dispatch:
@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 180
 
     steps:
+      - name: 0. 检出本仓库（拿 patch.py）
+        uses: actions/checkout@v4
+
       - name: 1. 准备环境
         run: |
           set -euxo pipefail
@@ -49,13 +52,38 @@ jobs:
           DIR=$(ls -d android_gki_kernel_*/ | head -1)
           echo "KDIR=$HOME/build/${DIR%/}" >> $GITHUB_ENV
 
-      - name: 3. 生成配置
+      - name: 3. 集成 BakaSU
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          BAKA_URL=$(printf 'https://github.com/Baka-SU/%s' 'BakaSU')
+          rm -rf KernelSU drivers/kernelsu
+          git clone --quiet "$BAKA_URL" KernelSU
+          echo "BakaSU: $(cd KernelSU && git log -1 --format='%h %s' | head -c 60)"
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          echo "realpath: $(realpath drivers/kernelsu)"
+          test -e "$(realpath drivers/kernelsu)/../.git" && echo "git check OK"
+          sed -i 's|^# source "drivers/kernelsu/Kconfig".*|source "drivers/kernelsu/Kconfig"|' drivers/Kconfig
+          sed -i 's|^# obj-$(CONFIG_KSU) += kernelsu/.*|obj-$(CONFIG_KSU) += kernelsu/|' drivers/Makefile
+          grep -n kernelsu drivers/Kconfig drivers/Makefile | head -4
+
+      - name: 4. 应用 hook 补丁
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/patch.py" "$KDIR"
+          echo ""
+          echo "=== 补丁后检查 ==="
+          grep -c "CONFIG_KSU_MANUAL_HOOK" fs/read_write.c fs/exec.c fs/open.c fs/stat.c drivers/input/input.c
+          echo "旧符号残留（应为 0）:"
+          grep -rn "ksu_vfs_read_hook\|ksu_handle_execve_ksud" --include=*.c fs/ drivers/ | grep -v kernelsu | wc -l
+
+      - name: 5. 生成配置
         run: |
           set -euxo pipefail
           cd "$KDIR"
           export PATH="/usr/lib/llvm-14/bin:$PATH"
-          export ARCH=arm64
-          export LLVM=1
+          export ARCH=arm64 LLVM=1
 
           rm -f .config
           PLATFORM_CFG=$(printf 'arch/arm64/configs/vendor/xiao%s_mt6895.config' 'mi')
@@ -64,35 +92,17 @@ jobs:
             "$PLATFORM_CFG" \
             arch/arm64/configs/vendor/xaga.config
 
-          echo "=== 集成 BakaSU (ReSukiSU) - 官方 submodule 方式 ==="
-          BAKA_URL=$(printf 'https://github.com/Baka-SU/%s' 'BakaSU')
-          rm -rf KernelSU drivers/kernelsu
-          git clone --quiet "$BAKA_URL" KernelSU
-          echo "  cloned: $(cd KernelSU && git log -1 --format='%h %s' | head -c 60)"
-          echo "  tags  : $(cd KernelSU && git describe --abbrev=0 --tags 2>/dev/null || echo none)"
-          echo "  commits: $(cd KernelSU && git rev-list --count HEAD)"
-          # 符号链接：drivers/kernelsu -> ../KernelSU/kernel
-          ln -sfn ../KernelSU/kernel drivers/kernelsu
-          ls -la drivers/kernelsu
-          echo "  Kbuild 检测: $(test -e "$(realpath drivers/kernelsu)/../.git" && echo OK || echo MISSING)"
-          # 确保 Kconfig / Makefile 有引用（ESK 原本就有，如被注释则恢复）
-          if ! grep -q '^source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
-            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          fi
-          if ! grep -q 'obj-$(CONFIG_KSU)' drivers/Makefile; then
-            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          fi
-          grep -n 'kernelsu' drivers/Kconfig drivers/Makefile | head -4
+          # binder_prio include 修复
           [ -f drivers/staging/binder_prio/binder_prio.c ] && \
             sed -i 's|#include <\(\.\./[^>]*\)>|#include "\1"|g' drivers/staging/binder_prio/binder_prio.c
 
           make ARCH=arm64 LLVM=1 olddefconfig
 
-          ./scripts/config --file .config --enable KSU
-          ./scripts/config --file .config --disable KSU_TRACEPOINT_HOOK
-          ./scripts/config --file .config --enable KSU_MANUAL_HOOK
           ./scripts/config --file .config --enable USER_NS
           ./scripts/config --file .config --enable CHECKPOINT_RESTORE
+          ./scripts/config --file .config --enable KSU
+          ./scripts/config --file .config --enable KSU_MANUAL_HOOK
+          ./scripts/config --file .config --disable KSU_TRACEPOINT_HOOK
           ./scripts/config --file .config --disable LTO
           ./scripts/config --file .config --disable LTO_CLANG
           ./scripts/config --file .config --disable LTO_CLANG_THIN
@@ -103,69 +113,56 @@ jobs:
           make ARCH=arm64 LLVM=1 syncconfig
 
           echo "=== .config ==="
-          grep -E 'CONFIG_USER_NS|CONFIG_LTO' .config
-          echo "=== autoconf.h（编译时实际用的）==="
-          grep -E 'CONFIG_USER_NS|CONFIG_LTO' include/generated/autoconf.h || echo "autoconf 里没有"
-
-          grep -q '^CONFIG_USER_NS=y$' .config || { echo "!! .config 里 USER_NS 不是 y"; exit 1; }
-
-      - name: 4. 编译 Image（单目标）
-        run: |
-          set -euxo pipefail
-          cd "$KDIR"
-          export PATH="/usr/lib/llvm-14/bin:$PATH"
-          export ARCH=arm64 LLVM=1
-          # 强制重建内嵌配置
-          rm -f kernel/config_data.gz kernel/config_data
-          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
-            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than -DCONFIG_KSU_WITH_KPROBES" Image
-
-          echo "=== 编译后 .config 是否被改 ==="
-          grep -E 'CONFIG_USER_NS|CONFIG_LTO' .config
-          echo "=== 编译后 autoconf.h ==="
-          grep -E 'CONFIG_USER_NS|CONFIG_LTO' include/generated/autoconf.h || echo "无"
-
-      - name: 5. 生成 Image.gz 和 dtb
-        run: |
-          set -euxo pipefail
-          cd "$KDIR"
-          export PATH="/usr/lib/llvm-14/bin:$PATH"
-          export ARCH=arm64 LLVM=1
-          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
-            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" \
-            Image.gz || echo "Image.gz 失败（不影响）"
-          make ARCH=arm64 LLVM=1 vendor/mediatek/mt6895.dtb || echo "dtb 失败（不影响）"
-          ls -la arch/arm64/boot/Image* vendor/mediatek/mt6895.dtb 2>/dev/null || true
-
-      - name: 6. 验证配置
-        run: |
-          set -euxo pipefail
-          cd "$KDIR"
-          echo "=== .config ==="
-          grep -E "CONFIG_USER_NS|CONFIG_LTO|CONFIG_KSU" .config
+          grep -E "CONFIG_USER_NS|CONFIG_KSU|CONFIG_LTO_NONE" .config
           echo "=== autoconf.h ==="
-          grep -E "CONFIG_USER_NS|CONFIG_LTO" include/generated/autoconf.h
-          echo "=== KSU 符号 ==="
-          grep -cE " ksu_| kernelsu" System.map 2>/dev/null || echo 0
+          grep -E "CONFIG_USER_NS|CONFIG_KSU" include/generated/autoconf.h
+          grep -q '^CONFIG_USER_NS=y$' .config
+          grep -q '^CONFIG_KSU=y$' .config
+
+      - name: 6. 编译 Image
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+          export ARCH=arm64 LLVM=1
+          rm -f kernel/config_data.gz
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" Image
+          echo ""
+          echo "=== 编译后 .config ==="
+          grep -E "CONFIG_USER_NS|CONFIG_KSU" .config
+
+      - name: 7. 验证配置
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
           echo "=== USER_NS 符号 ==="
-          if [ -f System.map ]; then
-            grep -E " (create_user_ns|free_user_ns|userns_install|from_kuid_munged)$" System.map || echo "  未找到 userns 符号"
-          else
-            echo "  System.map 不存在"
-          fi
+          grep -E " (create_user_ns|unshare_userns)$" System.map || echo "缺失"
+          echo "=== KSU 符号数 ==="
+          grep -cE " (ksu_|ksud_|kernelsu)" System.map || echo 0
+          echo "=== KSU 样例 ==="
+          grep -E " (ksu_|kernelsu)" System.map | head -8 || true
           echo "=== 产物 ==="
           ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz 2>/dev/null || true
-          ls -la vendor/mediatek/mt6895.dtb 2>/dev/null || true
-          grep -q "^CONFIG_USER_NS=y$" .config
-      - name: 7. 上传
+
+      - name: 8. 生成 Image.gz
+        run: |
+          set -euxo pipefail
+          cd "$KDIR"
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+          export ARCH=arm64 LLVM=1
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 \
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" Image.gz || echo "Image.gz 失败"
+          ls -la arch/arm64/boot/Image arch/arm64/boot/Image.gz 2>/dev/null || true
+
+      - name: 9. 上传
         uses: actions/upload-artifact@v4
         with:
-          name: xaga-userns
+          name: xaga-userns-bakasu
           path: |
             /home/runner/build/android_gki_kernel_*/System.map
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image
             /home/runner/build/android_gki_kernel_*/arch/arm64/boot/Image.gz
-            /home/runner/build/android_gki_kernel_*/vendor/mediatek/mt6895.dtb
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 30
