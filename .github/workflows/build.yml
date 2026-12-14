@@ -64,16 +64,17 @@ jobs:
             "$PLATFORM_CFG" \
             arch/arm64/configs/vendor/xaga.config
 
-          echo "=== 集成 BakaSU (ReSukiSU) ==="
-          BAKA_URL=$(printf 'https://github.com/Baka-SU/BakaSU/archive/refs/heads/%s.tar.gz' 'main')
-          curl -L --retry 3 --max-time 600 -o /tmp/bakasu.tar.gz "$BAKA_URL"
-          mkdir -p /tmp/bakasu && tar xzf /tmp/bakasu.tar.gz -C /tmp/bakasu
-          BAKA_SRC=$(ls -d /tmp/bakasu/*/ | head -1)
-          echo "  BakaSU 源码: $BAKA_SRC"
-          rm -rf drivers/kernelsu
-          mkdir -p drivers/kernelsu
-          cp -r "${BAKA_SRC}kernel/." drivers/kernelsu/
-          echo "  已复制 $(ls drivers/kernelsu | wc -l) 个条目"
+          echo "=== 集成 BakaSU (ReSukiSU) - 官方 submodule 方式 ==="
+          BAKA_URL=$(printf 'https://github.com/Baka-SU/%s' 'BakaSU')
+          rm -rf KernelSU drivers/kernelsu
+          git clone --quiet "$BAKA_URL" KernelSU
+          echo "  cloned: $(cd KernelSU && git log -1 --format='%h %s' | head -c 60)"
+          echo "  tags  : $(cd KernelSU && git describe --abbrev=0 --tags 2>/dev/null || echo none)"
+          echo "  commits: $(cd KernelSU && git rev-list --count HEAD)"
+          # 符号链接：drivers/kernelsu -> ../KernelSU/kernel
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          ls -la drivers/kernelsu
+          echo "  Kbuild 检测: $(test -e "$(realpath drivers/kernelsu)/../.git" && echo OK || echo MISSING)"
           # 确保 Kconfig / Makefile 有引用（ESK 原本就有，如被注释则恢复）
           if ! grep -q '^source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
