@@ -89,6 +89,8 @@ jobs:
           make ARCH=arm64 LLVM=1 olddefconfig
 
           ./scripts/config --file .config --enable KSU
+          ./scripts/config --file .config --disable KSU_TRACEPOINT_HOOK
+          ./scripts/config --file .config --enable KSU_MANUAL_HOOK
           ./scripts/config --file .config --enable USER_NS
           ./scripts/config --file .config --enable CHECKPOINT_RESTORE
           ./scripts/config --file .config --disable LTO
@@ -116,7 +118,7 @@ jobs:
           # 强制重建内嵌配置
           rm -f kernel/config_data.gz kernel/config_data
           make -j"$(nproc)" ARCH=arm64 LLVM=1 \
-            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than" Image
+            KCFLAGS="-Wno-error=frame-larger-than -Wno-frame-larger-than -DCONFIG_KSU_WITH_KPROBES" Image
 
           echo "=== 编译后 .config 是否被改 ==="
           grep -E 'CONFIG_USER_NS|CONFIG_LTO' .config
@@ -143,7 +145,9 @@ jobs:
           grep -E "CONFIG_USER_NS|CONFIG_LTO|CONFIG_KSU" .config
           echo "=== autoconf.h ==="
           grep -E "CONFIG_USER_NS|CONFIG_LTO" include/generated/autoconf.h
-          echo "=== System.map 符号（关键）==="
+          echo "=== KSU 符号 ==="
+          grep -cE " ksu_| kernelsu" System.map 2>/dev/null || echo 0
+          echo "=== USER_NS 符号 ==="
           if [ -f System.map ]; then
             grep -E " (create_user_ns|free_user_ns|userns_install|from_kuid_munged)$" System.map || echo "  未找到 userns 符号"
           else
